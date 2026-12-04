@@ -88,6 +88,43 @@ To start again with an empty notebook (do this before each rehearsal):
 ../.venv/bin/python create_agent.py --new-memory
 ```
 
+## The demo page
+
+```bash
+../.venv/bin/python app.py
+```
+
+Then open http://127.0.0.1:8765. The conversation is on the left and Vinnie's
+notebook is on the right.
+
+- **Pick a session** to load its documents and the question.
+- **Replay saved answer** shows the saved run instantly. The notebook marks
+  each file as new or updated, with added lines in green and replaced lines
+  struck through.
+- **Ask Vinnie live** starts a real session and shows what he reads and writes
+  while you wait. A short question comes back in seconds. The three full
+  sessions take a minute or two each.
+- **Click a citation** in his answer, such as `people/priya.md`, to open that
+  note.
+- **New empty notebook** starts again from nothing. The old notebook stays in
+  the workspace.
+
+If port 8765 is taken, run `PORT=8766 ../.venv/bin/python app.py`.
+
+## The eval set
+
+Fifteen cases, graded on the notebook Vinnie leaves and on his answer. See
+[eval/README.md](eval/README.md) for the cases, the commands and the recorded
+result (42 of 45 trials passed, with the three failures explained).
+
+## The slides
+
+[deck/vinnie-demo.pptx](deck/vinnie-demo.pptx): twelve slides laid out as a
+restaurant menu, with speaker notes on every slide. The `.pptx` is the file
+to present. `deck/build_deck.js` regenerates it from the newest eval result,
+but its colour theme is applied by a helper script that is not in this repo,
+so a rebuild on another machine comes out in PowerPoint's default colours.
+
 ## Two-minute demo script
 
 Run all the sessions **before** the demo. Each takes minutes, which is too slow
@@ -138,6 +175,9 @@ back.
 | `inspect_memory.py` | Shows the notebook, the diff between two sessions, or the write history. |
 | `scorecard.py` | Keyword checks on the saved answers and notebook snapshots. No API calls. |
 | `common.py` | Credentials, the `pair_wine` tool, the session runner. |
+| `app.py`, `ui/index.html` | The demo page. |
+| `eval/` | The eval set: cases, runner, seed notebooks, results. |
+| `deck/` | The slides and the script that builds them. |
 | `data/round1`, `round2`, `round3` | The documents for each session. |
 | `wine_cellar.json` | The bottles `pair_wine` searches. |
 | `outputs/` | Saved answers and notebook snapshots. |

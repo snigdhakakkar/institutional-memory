@@ -50,7 +50,9 @@ def get_client() -> anthropic.Anthropic:
         values = dotenv_values(env_file)
         key = (values.get("ANTHROPIC_API_KEY") or "").strip()
         if key and not key.startswith("paste-"):
-            base_url = (values.get("ANTHROPIC_BASE_URL") or "").strip() or None
+            # Take the address from the same file as the key. Passing None would let
+            # the SDK pick up a gateway address exported in the shell.
+            base_url = (values.get("ANTHROPIC_BASE_URL") or "").strip() or "https://api.anthropic.com"
             return anthropic.Anthropic(api_key=key, base_url=base_url)
     if os.environ.get("ANTHROPIC_API_KEY"):
         return anthropic.Anthropic()
@@ -157,31 +159,38 @@ def load_docs(round_name: str) -> str:
 
 
 # ── Session runner ───────────────────────────────────────────────────────────
-def run_session(client, label: str, title: str, user_message: str) -> str:
-    """Start a new session with the memory store attached, send one message, stream
-    the reply, answer pair_wine calls, and save the answer and a memory snapshot.
-    Returns the final answer text."""
-    ids = load_ids()
+STORE_INSTRUCTIONS = (
+    "Your tasting notebook: everything you have learned about this team in "
+    "earlier sessions. Read it before you answer. Follow your memory rules "
+    "when you write to it."
+)
+
+
+def run_turn(client, agent_id: str, environment_id: str, store_id: str,
+             title: str, user_message: str, echo: bool = True, on_event=None) -> dict:
+    """One new session with the memory store attached and one user message.
+    Streams the reply and answers pair_wine calls. Returns the final answer,
+    the session ID, a trace of what happened and the session's token usage.
+    `on_event`, if given, is called with a small dict for each step, so a UI can
+    show progress: {"kind": "text" | "memory" | "tool" | "wine", ...}."""
+    say = print if echo else (lambda *args, **kwargs: None)
+    emit = on_event or (lambda event: None)
     session = client.beta.sessions.create(
-        agent=ids["agent_id"],
-        environment_id=ids["environment_id"],
+        agent=agent_id,
+        environment_id=environment_id,
         title=title,
-        resources=[
-            {
-                "type": "memory_store",
-                "memory_store_id": ids["memory_store_id"],
-                "access": "read_write",
-                "instructions": (
-                    "Your tasting notebook: everything you have learned about this "
-                    "team in earlier sessions. Read it before you answer. Follow "
-                    "your memory rules when you write to it."
-                ),
-            }
-        ],
+        resources=[{
+            "type": "memory_store",
+            "memory_store_id": store_id,
+            "access": "read_write",
+            "instructions": STORE_INSTRUCTIONS,
+        }],
     )
-    print(f"\nSession {session.id} started ({title}). Vinnie is working...\n")
+    say(f"\nSession {session.id} started ({title}). Vinnie is working...\n")
 
     segments = [[]]  # text between tool calls; the last segment is the answer
+    trace = []       # every tool call and message, for later inspection
+    status = "ok"
     with client.beta.sessions.events.stream(session_id=session.id) as stream:
         client.beta.sessions.events.send(
             session_id=session.id,
@@ -192,40 +201,75 @@ def run_session(client, label: str, title: str, user_message: str) -> str:
                 for block in event.content:
                     if block.type == "text":
                         segments[-1].append(block.text)
-                        print(block.text, end="", flush=True)
+                        trace.append({"type": "message", "text": block.text})
+                        emit({"kind": "text", "text": block.text})
+                        say(block.text, end="", flush=True)
             elif event.type == "agent.tool_use":
                 segments.append([])
                 tool_input = event.input or {}
+                trace.append({"type": "tool", "name": event.name, "input": tool_input})
                 target = str(
                     tool_input.get("file_path") or tool_input.get("path")
                     or tool_input.get("command") or tool_input.get("pattern") or ""
                 )
                 marker = "memory" if "/mnt/memory" in target else "tool"
-                print(f"\n  [{marker}: {event.name}  {target[:110]}]", flush=True)
+                emit({"kind": marker, "name": event.name, "target": target[:200]})
+                say(f"\n  [{marker}: {event.name}  {target[:110]}]", flush=True)
             elif event.type == "agent.custom_tool_use":
                 segments.append([])
-                print(f"\n  [pair_wine  {json.dumps(event.input)}]", flush=True)
+                result = _run_custom_tool(event.name, event.input or {})
+                trace.append({"type": "pair_wine", "input": event.input, "result": json.loads(result)})
+                emit({"kind": "wine", "input": event.input,
+                      "bottles": [w["name"] for w in json.loads(result).get("candidates", [])]})
+                say(f"\n  [pair_wine  {json.dumps(event.input)}]", flush=True)
                 client.beta.sessions.events.send(
                     session_id=session.id,
                     events=[{
                         "type": "user.custom_tool_result",
                         "custom_tool_use_id": event.id,
-                        "content": [{"type": "text", "text": _run_custom_tool(event.name, event.input or {})}],
+                        "content": [{"type": "text", "text": result}],
                     }],
                 )
             elif event.type == "session.error":
+                trace.append({"type": "error", "detail": str(getattr(event, "error", event))})
                 print(f"\n  [session error: {getattr(event, 'error', event)}]", file=sys.stderr)
             elif event.type == "session.status_idle":
                 stop = getattr(event, "stop_reason", None)
                 if getattr(stop, "type", None) != "requires_action":
                     break  # requires_action means it is waiting on our tool result
             elif event.type == "session.status_terminated":
+                status = "terminated"
                 print("\n  [session terminated]", file=sys.stderr)
                 break
 
     texts = ["".join(parts).strip() for parts in segments]
     texts = [text for text in texts if text]
     answer = texts[-1] if texts else ""
+
+    usage = {}
+    try:
+        raw = client.beta.sessions.retrieve(session_id=session.id).usage
+        usage = {
+            "input_tokens": raw.input_tokens,
+            "output_tokens": raw.output_tokens,
+            "cache_read_input_tokens": raw.cache_read_input_tokens,
+            "cache_write_input_tokens": (raw.cache_creation.ephemeral_5m_input_tokens
+                                         + raw.cache_creation.ephemeral_1h_input_tokens),
+            "active_seconds": raw.active_seconds,
+        }
+    except (anthropic.APIError, AttributeError):
+        pass  # usage is nice to have; a run is still valid without it
+    return {"answer": answer, "session_id": session.id, "status": status,
+            "trace": trace, "usage": usage}
+
+
+def run_session(client, label: str, title: str, user_message: str) -> str:
+    """Run one demo session against the saved notebook, then save the answer and a
+    notebook snapshot to outputs/. Returns the final answer text."""
+    ids = load_ids()
+    result = run_turn(client, ids["agent_id"], ids["environment_id"],
+                      ids["memory_store_id"], title, user_message)
+    answer = result["answer"]
     if not answer:
         print("\nVinnie returned no text. Check the session in the Console.", file=sys.stderr)
 
